@@ -1,0 +1,764 @@
+#!/usr/bin/env perl
+
+#
+# Simple Keyring In Perl (Skip) - Modernized & Linux-Hardened
+# Modernized for Perl 5.36+ and Linux security
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the same terms as Perl itself.
+#
+
+use v5.36;
+
+use Crypt::Argon2 qw(argon2id_raw);
+use Crypt::AuthEnc::GCM;
+use Crypt::PRNG qw(random_bytes);
+use Cwd qw(abs_path);
+use Encode qw(encode decode);
+use Expect;
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL S_IMODE);
+use File::Basename qw(basename dirname);
+use File::Path qw(make_path);
+use File::Spec;
+use Getopt::Long qw(:config bundling no_ignore_case require_order);
+use IO::Select;
+use IO::Socket::UNIX;
+use JSON::PP ();
+use MIME::Base64 qw(encode_base64 decode_base64);
+use POSIX qw(setsid WIFEXITED WEXITSTATUS WTERMSIG);
+use Socket qw(SOCK_STREAM SOL_SOCKET);
+use Term::ReadKey qw(ReadMode ReadLine);
+
+our $VERSION = '0.20';
+
+my $JSON = JSON::PP->new->utf8(1)->canonical(1);
+
+my %KDF_DEFAULTS = (
+    kdf         => 'argon2id',
+    t_cost      => 3,
+    m_factor    => '64M',
+    parallelism => 1,
+);
+
+my $SO_PEERCRED = eval { Socket::SO_PEERCRED() };
+
+END {
+    eval { ReadMode('restore') };
+}
+
+# ---------------------------------------------------------------------------
+# Default paths (XDG Base Directory + XDG_RUNTIME_DIR)
+# ---------------------------------------------------------------------------
+sub default_db_path () {
+    my $data_home = $ENV{XDG_DATA_HOME}
+        || File::Spec->catdir($ENV{HOME} // die("HOME not set\n"), '.local', 'share');
+    return File::Spec->catfile($data_home, 'skip', 'skip.db');
+}
+
+sub default_sock_path () {
+    my $rt = $ENV{XDG_RUNTIME_DIR};
+    if (defined $rt && length $rt && -d $rt && !-l $rt) {
+        return File::Spec->catfile($rt, 'skip', 'agent.sock');
+    }
+    return File::Spec->catfile('/tmp', "skip-$<", 'agent.sock');
+}
+
+# ---------------------------------------------------------------------------
+# CLI options
+# ---------------------------------------------------------------------------
+my %opts = (
+    d => default_db_path(),
+    s => default_sock_path(),
+);
+
+GetOptions(
+    'a|agent'      => \$opts{a},
+    'd|db=s'       => \$opts{d},
+    'e|expect=s'   => \$opts{e},
+    'f|forward'    => \$opts{f},
+    'F|foreground' => \$opts{F},
+    'h|help'       => \$opts{h},
+    'i|insert=s'   => \$opts{i},
+    'l|list'       => \$opts{l},
+    'n|no-newline' => \$opts{n},
+    'p|passwd'     => \$opts{p},
+    'q|query=s'    => \$opts{q},
+    'r|remove=s'   => \$opts{r},
+    's|socket=s'   => \$opts{s},
+    't|timeout=i'  => \$opts{t},
+    'x|exit'       => \$opts{x},
+) or die "Invalid options (use -h for help)\n";
+
+if ($opts{h}) {
+    say <<~"USAGE";
+    Usage: skip [OPTION]... [COMMAND [ARG]...]
+
+    Query and manage encrypted keyring entries (v$VERSION).
+
+    Options (defaults in brackets):
+        -a, --agent       start agent
+        -d, --db FILE     vault database file [$opts{d}]
+        -e, --expect EXPR run COMMAND and reply to EXPR with secret from -q NAME
+        -f, --forward     forward STDIN to COMMAND and send C-d after EXPR match
+        -F, --foreground  run agent in foreground (with -a, e.g. for systemd)
+        -h, --help        show help
+        -i, --insert NAME insert or update secret (prompted) for NAME
+        -l, --list        list stored secret names
+        -n, --no-newline  do not print trailing newline on -q
+        -p, --passwd      change database master password (re-keys vault)
+        -q, --query NAME  query stored secret for NAME from running agent
+        -r, --remove NAME remove secret for NAME
+        -s, --socket FILE unix socket [$opts{s}]
+        -t, --timeout SEC abort COMMAND / exit agent after SEC seconds [15 / 0]
+        -x, --exit        direct running agent to exit
+    USAGE
+    exit 0;
+}
+
+# Validate primary mode combinations
+my @modes = grep { defined $opts{$_} && $opts{$_} } qw(a i l p q r);
+die "Options -a, -i, -l, -p, -q, and -r are mutually exclusive\n" if @modes > 1;
+die "Nothing to do (use -h for help)\n" if !@modes && !$opts{x};
+die "Option -t must be >= 0\n" if defined $opts{t} && $opts{t} < 0;
+
+umask 0077;
+
+# ---------------------------------------------------------------------------
+# Security helpers
+# ---------------------------------------------------------------------------
+sub wipe ($ref) {
+    return unless defined $$ref;
+    $$ref = "\0" x length($$ref);
+    undef $$ref;
+}
+
+sub harden_process () {
+    eval {
+        require BSD::Resource;
+        BSD::Resource::setrlimit(BSD::Resource::RLIMIT_CORE(), 0, 0);
+    };
+    eval {
+        require Linux::Prctl;
+        Linux::Prctl::set_dumpable(0);
+    };
+}
+
+sub verify_peer_cred ($sock) {
+    if ($^O eq 'linux') {
+        die "SO_PEERCRED unavailable on Linux\n" unless defined $SO_PEERCRED;
+        my $cred = $sock->getsockopt(SOL_SOCKET, $SO_PEERCRED);
+        return 0 unless defined $cred && length($cred) >= 12;
+        my (undef, $peer_uid, undef) = unpack('iII', $cred);
+        return defined($peer_uid) && $peer_uid == $<;
+    }
+    return 1;
+}
+
+sub ensure_secure_dir ($dir) {
+    die "Refusing symlink directory: $dir\n" if -l $dir;
+    if (!-d $dir) {
+        make_path($dir, { mode => 0700 })
+            or die "Cannot create directory $dir: $!\n";
+    }
+    my @st = lstat($dir) or die "Cannot stat $dir: $!\n";
+    die "Refusing symlink directory: $dir\n" if -l _;
+    die "$dir is not a directory\n" unless -d _;
+    die "Unsafe ownership on directory $dir\n" if $st[4] != $<;
+    if (S_IMODE($st[2]) & 0077) {
+        chmod 0700, $dir or die "Cannot set 0700 on $dir: $!\n";
+    }
+}
+
+sub canonicalize_path ($path) {
+    my $dir = dirname($path);
+    ensure_secure_dir($dir);
+    my $abs_dir = abs_path($dir) // die "Cannot resolve path $dir: $!\n";
+    return File::Spec->catfile($abs_dir, basename($path));
+}
+
+sub verify_regular_file ($path) {
+    my @st = lstat($path) or die "Cannot stat $path: $!\n";
+    die "Refusing symlink file: $path\n" if -l _;
+    die "$path is not a regular file\n" unless -f _;
+    die "Unsafe ownership on $path\n" if $st[4] != $<;
+    die "Unsafe permissions on $path (expected 0600)\n" if S_IMODE($st[2]) & 0077;
+}
+
+sub verify_socket_file ($path) {
+    my @st = lstat($path) or return 0;
+    die "Refusing symlink socket: $path\n" if -l _;
+    die "$path exists and is not a socket\n" unless -S _;
+    die "Unsafe ownership on socket $path\n" if $st[4] != $<;
+    die "Unsafe permissions on socket $path\n" if S_IMODE($st[2]) & 0077;
+    return 1;
+}
+
+sub prompt_secret ($prompt) {
+    my ($tty, $need_close) = (\*STDIN, 0);
+    if (open my $fh, '+<', '/dev/tty') {
+        $tty        = $fh;
+        $need_close = 1;
+    }
+    binmode($tty, ':encoding(UTF-8)');
+
+    local $SIG{INT} = sub {
+        eval { ReadMode('restore', $tty) };
+        print STDERR "\n";
+        exit 130;
+    };
+
+    print STDERR $prompt;
+    ReadMode('noecho', $tty);
+    my $val = ReadLine(0, $tty);
+    ReadMode('restore', $tty);
+    print STDERR "\n";
+    close $tty if $need_close;
+
+    die "Failed to read input\n" unless defined $val;
+    chomp $val;
+    return $val;
+}
+
+# ---------------------------------------------------------------------------
+# Vault cryptography (Argon2id + AES-256-GCM)
+# ---------------------------------------------------------------------------
+sub build_aad ($hdr) {
+    return join(
+        '|',
+        'skip-v2',
+        $hdr->{kdf},
+        $hdr->{t_cost},
+        $hdr->{m_factor},
+        $hdr->{parallelism},
+        $hdr->{salt},
+        $hdr->{iv},
+    );
+}
+
+sub read_vault_envelope ($db_path) {
+    verify_regular_file($db_path);
+    open my $fh, '<:raw', $db_path or die "Cannot open $db_path: $!\n";
+    local $/;
+    my $raw = <$fh>;
+    close $fh;
+
+    my $hdr = eval { $JSON->decode($raw) };
+    die "Corrupted vault format in $db_path\n" if $@ || ref($hdr) ne 'HASH';
+    die "Unsupported vault version\n" unless ($hdr->{version} // 0) == 2;
+    die "Unsupported KDF\n" unless ($hdr->{kdf} // '') eq 'argon2id';
+
+    for my $k (qw(t_cost m_factor parallelism salt iv tag ciphertext)) {
+        die "Missing vault field '$k'\n" unless defined $hdr->{$k};
+    }
+    return $hdr;
+}
+
+sub derive_key ($pw, $hdr) {
+    my $pw_bytes = encode('UTF-8', $pw);
+    my $salt     = decode_base64($hdr->{salt});
+    die "Invalid salt length\n" unless length($salt) >= 16;
+
+    my $key = argon2id_raw(
+        $pw_bytes,
+        $salt,
+        int($hdr->{t_cost}),
+        $hdr->{m_factor},
+        int($hdr->{parallelism}),
+        32,
+    );
+    wipe(\$pw_bytes);
+    return $key;
+}
+
+sub decrypt_secrets ($hdr, $key) {
+    my $iv  = decode_base64($hdr->{iv});
+    my $tag = decode_base64($hdr->{tag});
+    my $ct  = decode_base64($hdr->{ciphertext});
+    my $aad = build_aad($hdr);
+
+    my $gcm = Crypt::AuthEnc::GCM->new('AES', $key, $iv);
+    $gcm->adata_add($aad);
+    my $pt = $gcm->decrypt_add($ct);
+    $gcm->decrypt_done($tag)
+        or die "Invalid db password or corrupted vault\n";
+
+    my $payload = eval { $JSON->decode($pt) };
+    wipe(\$pt);
+    die "Corrupted vault payload\n"
+        if $@ || ref($payload) ne 'HASH' || ref($payload->{secrets}) ne 'HASH';
+
+    return $payload->{secrets};
+}
+
+sub write_vault ($db_path, $hdr, $key, $secrets) {
+    my $iv      = random_bytes(12);
+    my %new_hdr = (
+        version     => 2,
+        kdf         => $hdr->{kdf},
+        t_cost      => int($hdr->{t_cost}),
+        m_factor    => $hdr->{m_factor},
+        parallelism => int($hdr->{parallelism}),
+        salt        => $hdr->{salt},
+        iv          => encode_base64($iv, ''),
+    );
+
+    my $pt  = $JSON->encode({ version => 2, secrets => $secrets });
+    my $aad = build_aad(\%new_hdr);
+
+    my $gcm = Crypt::AuthEnc::GCM->new('AES', $key, $iv);
+    $gcm->adata_add($aad);
+    my $ct  = $gcm->encrypt_add($pt);
+    my $tag = $gcm->encrypt_done();
+    wipe(\$pt);
+
+    $new_hdr{tag}        = encode_base64($tag, '');
+    $new_hdr{ciphertext} = encode_base64($ct, '');
+
+    my $out = $JSON->encode(\%new_hdr);
+    my $tmp = "$db_path.tmp.$$." . unpack('H*', random_bytes(6));
+
+    sysopen(my $fh, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600)
+        or die "Cannot create temp file $tmp: $!\n";
+    binmode($fh, ':raw');
+    print {$fh} $out or do {
+        close $fh;
+        unlink $tmp;
+        die "Write error on $tmp: $!\n";
+    };
+    close $fh or do {
+        unlink $tmp;
+        die "Close error on $tmp: $!\n";
+    };
+    chmod 0600, $tmp;
+    rename($tmp, $db_path) or do {
+        unlink $tmp;
+        die "Cannot replace $db_path: $!\n";
+    };
+}
+
+sub new_header () {
+    return {
+        version => 2,
+        %KDF_DEFAULTS,
+        salt    => encode_base64(random_bytes(16), ''),
+    };
+}
+
+sub unlock_vault ($db_path, $create_if_missing = 0) {
+    if (-e $db_path) {
+        my $hdr     = read_vault_envelope($db_path);
+        my $pw      = prompt_secret('Enter db password: ');
+        my $key     = derive_key($pw, $hdr);
+        wipe(\$pw);
+        my $secrets = decrypt_secrets($hdr, $key);
+        return ($hdr, $key, $secrets);
+    }
+
+    die "Vault not found: $db_path\n" unless $create_if_missing;
+
+    my $pw1 = prompt_secret('Create db password: ');
+    die "Password cannot be empty\n" unless length $pw1;
+    my $pw2 = prompt_secret('Confirm db password: ');
+    if ($pw1 ne $pw2) {
+        wipe(\$pw1);
+        wipe(\$pw2);
+        die "Passwords do not match\n";
+    }
+    wipe(\$pw2);
+
+    my $hdr = new_header();
+    my $key = derive_key($pw1, $hdr);
+    wipe(\$pw1);
+    return ($hdr, $key, {});
+}
+
+# ---------------------------------------------------------------------------
+# Unix socket IPC client
+# ---------------------------------------------------------------------------
+sub query_agent ($sock_path, $req, $die_on_err = 1) {
+    if (!verify_socket_file($sock_path)) {
+        die "Agent socket not found: $sock_path\n" if $die_on_err;
+        return undef;
+    }
+
+    my $sock = IO::Socket::UNIX->new(
+        Type => SOCK_STREAM,
+        Peer => $sock_path,
+    );
+    if (!$sock) {
+        die "Cannot connect to agent ($sock_path): $!\n" if $die_on_err;
+        return undef;
+    }
+    if (!verify_peer_cred($sock)) {
+        close $sock;
+        die "Peer UID mismatch on agent socket $sock_path\n";
+    }
+
+    binmode($sock, ':raw');
+    my $payload = $JSON->encode($req) . "\n";
+    my $written = syswrite($sock, $payload);
+    if (!defined $written || $written != length($payload)) {
+        close $sock;
+        die "Failed to write to agent\n" if $die_on_err;
+        return undef;
+    }
+
+    my $buf = '';
+    while (length($buf) < 65536) {
+        my $n = sysread($sock, my $chunk, 4096);
+        last if !defined($n) || $n == 0;
+        $buf .= $chunk;
+        last if $buf =~ /\n/;
+    }
+    close $sock;
+
+    $buf =~ s/\r?\n.*//s;
+    my $resp = eval { $JSON->decode($buf) };
+    if ($@ || ref($resp) ne 'HASH') {
+        die "Invalid response from agent\n" if $die_on_err;
+        return undef;
+    }
+    return $resp;
+}
+
+# ---------------------------------------------------------------------------
+# Agent server (IO::Socket::UNIX + IO::Select)
+# ---------------------------------------------------------------------------
+sub run_agent ($db_path, $sock_path, $hdr, $key, $ttl, $foreground) {
+    if (verify_socket_file($sock_path)) {
+        my $ping = query_agent($sock_path, { cmd => 'ping' }, 0);
+        die "Agent already running\n" if $ping && $ping->{ok};
+        unlink $sock_path or die "Cannot remove stale socket $sock_path: $!\n";
+    }
+
+    my $server = IO::Socket::UNIX->new(
+        Type   => SOCK_STREAM,
+        Local  => $sock_path,
+        Listen => 16,
+    ) or die "Cannot bind socket $sock_path: $!\n";
+    chmod 0600, $sock_path or die "Cannot chmod socket $sock_path: $!\n";
+
+    my ($r_pipe, $w_pipe);
+    if (!$foreground) {
+        pipe($r_pipe, $w_pipe) or die "pipe failed: $!\n";
+        my $pid = fork();
+        die "fork failed: $!\n" unless defined $pid;
+
+        if ($pid > 0) {
+            close $w_pipe;
+            wipe(\$key);
+            my $status = <$r_pipe> // '';
+            close $r_pipe;
+            if ($status eq "OK\n") {
+                say 'Agent started';
+                exit 0;
+            }
+            die($status || "Agent failed to start\n");
+        }
+        close $r_pipe;
+        setsid() or do {
+            print {$w_pipe} "setsid failed: $!\n";
+            exit 1;
+        };
+        chdir '/' or do {
+            print {$w_pipe} "chdir failed: $!\n";
+            exit 1;
+        };
+    }
+
+    harden_process();
+
+    if (!$foreground) {
+        open(STDIN,  '<',  '/dev/null') or die "Cannot reopen STDIN: $!\n";
+        open(STDOUT, '>',  '/dev/null') or die "Cannot reopen STDOUT: $!\n";
+        open(STDERR, '>&', \*STDOUT)    or die "Cannot reopen STDERR: $!\n";
+        print {$w_pipe} "OK\n";
+        close $w_pipe;
+    } else {
+        say 'Agent started (foreground)';
+    }
+
+    my $running  = 1;
+    my $deadline = $ttl ? (time() + $ttl) : undef;
+
+    local $SIG{PIPE} = 'IGNORE';
+    local $SIG{INT}  = sub { $running = 0 };
+    local $SIG{TERM} = sub { $running = 0 };
+    local $SIG{HUP}  = sub { $running = 0 };
+
+    my $sel = IO::Select->new($server);
+    my %clients;
+    my $expected_salt = $hdr->{salt};
+
+    while ($running) {
+        my $wait = 1.0;
+        if (defined $deadline) {
+            my $rem = $deadline - time();
+            if ($rem <= 0) {
+                $running = 0;
+                last;
+            }
+            $wait = $rem if $rem < $wait;
+        }
+
+        my @ready = $sel->can_read($wait);
+        my $now   = time();
+
+        for my $fh (@ready) {
+            if ($fh == $server) {
+                my $client = $server->accept() or next;
+                if (!verify_peer_cred($client)) {
+                    close $client;
+                    next;
+                }
+                binmode($client, ':raw');
+                $client->blocking(0);
+                $sel->add($client);
+                $clients{fileno($client)} = {
+                    fh       => $client,
+                    buf      => '',
+                    deadline => $now + 5,
+                };
+                next;
+            }
+
+            my $id  = fileno($fh);
+            my $rec = $clients{$id};
+            if (!$rec) {
+                $sel->remove($fh);
+                close $fh;
+                next;
+            }
+
+            my $n = sysread($fh, my $chunk, 4096);
+            if (!defined $n) {
+                next if $!{EAGAIN} || $!{EWOULDBLOCK};
+                $sel->remove($fh);
+                close $fh;
+                delete $clients{$id};
+                next;
+            }
+            if ($n == 0) {
+                $sel->remove($fh);
+                close $fh;
+                delete $clients{$id};
+                next;
+            }
+
+            $rec->{buf} .= $chunk;
+            if (length($rec->{buf}) > 8192) {
+                $sel->remove($fh);
+                close $fh;
+                delete $clients{$id};
+                next;
+            }
+
+            if ($rec->{buf} =~ s/^(.*?)\r?\n//s) {
+                my $line = $1;
+                my $resp = handle_agent_request(
+                    $line, $db_path, $expected_salt, $key, \$running,
+                );
+                my $out = $JSON->encode($resp) . "\n";
+                $fh->blocking(1);
+                syswrite($fh, $out);
+                $sel->remove($fh);
+                close $fh;
+                delete $clients{$id};
+            }
+        }
+
+        # Reap stalled client connections
+        for my $id (keys %clients) {
+            if ($now > $clients{$id}{deadline}) {
+                my $fh = $clients{$id}{fh};
+                $sel->remove($fh);
+                close $fh;
+                delete $clients{$id};
+            }
+        }
+    }
+
+    for my $id (keys %clients) {
+        close $clients{$id}{fh};
+    }
+    close $server;
+    unlink $sock_path;
+    wipe(\$key);
+    exit 0;
+}
+
+sub handle_agent_request ($line, $db_path, $expected_salt, $key, $running_ref) {
+    my $req = eval { $JSON->decode($line) };
+    return { ok => JSON::PP::false, error => 'invalid_json' }
+        if $@ || ref($req) ne 'HASH';
+
+    my $cmd = $req->{cmd} // '';
+    if ($cmd eq 'ping') {
+        return { ok => JSON::PP::true };
+    }
+    if ($cmd eq 'exit') {
+        $$running_ref = 0;
+        return { ok => JSON::PP::true };
+    }
+    if ($cmd eq 'get') {
+        my $name = $req->{name};
+        return { ok => JSON::PP::false, error => 'missing_name' }
+            unless defined $name && !ref($name) && length($name);
+
+        my $cur_hdr = eval { read_vault_envelope($db_path) };
+        return { ok => JSON::PP::false, error => 'vault_read_error' }
+            if $@ || !$cur_hdr;
+
+        if ($cur_hdr->{salt} ne $expected_salt) {
+            return { ok => JSON::PP::false, error => 'vault_rekeyed_restart_agent' };
+        }
+
+        my $secrets = eval { decrypt_secrets($cur_hdr, $key) };
+        return { ok => JSON::PP::false, error => 'vault_decrypt_error' }
+            if $@ || !$secrets;
+
+        if (exists $secrets->{$name}) {
+            return { ok => JSON::PP::true, secret => $secrets->{$name} };
+        }
+        return { ok => JSON::PP::false, error => 'not_found' };
+    }
+
+    return { ok => JSON::PP::false, error => 'unknown_command' };
+}
+
+# ---------------------------------------------------------------------------
+# Main dispatch
+# ---------------------------------------------------------------------------
+my $db_path   = canonicalize_path($opts{d});
+my $sock_path = canonicalize_path($opts{s});
+
+if ($opts{a}) {
+    my ($hdr, $key, $secrets) = unlock_vault($db_path, 0);
+    undef $secrets;
+    my $ttl = $opts{t} // 0;
+    run_agent($db_path, $sock_path, $hdr, $key, $ttl, $opts{F});
+}
+elsif (defined $opts{i}) {
+    die "Secret name cannot be empty\n" unless length $opts{i};
+    harden_process();
+    my ($hdr, $key, $secrets) = unlock_vault($db_path, 1);
+    my $pw = prompt_secret("Enter $opts{i} secret: ");
+    $secrets->{$opts{i}} = $pw;
+    write_vault($db_path, $hdr, $key, $secrets);
+    wipe(\$pw);
+    wipe(\$key);
+    say "Secret $opts{i} stored";
+}
+elsif (defined $opts{r}) {
+    harden_process();
+    my ($hdr, $key, $secrets) = unlock_vault($db_path, 0);
+    if (exists $secrets->{$opts{r}}) {
+        delete $secrets->{$opts{r}};
+        write_vault($db_path, $hdr, $key, $secrets);
+        say "Secret $opts{r} removed";
+    } else {
+        say STDERR "Secret $opts{r} not found";
+    }
+    wipe(\$key);
+}
+elsif ($opts{l}) {
+    harden_process();
+    my (undef, $key, $secrets) = unlock_vault($db_path, 0);
+    wipe(\$key);
+    say $_ for sort keys %$secrets;
+}
+elsif ($opts{p}) {
+    harden_process();
+    my (undef, $old_key, $secrets) = unlock_vault($db_path, 0);
+    wipe(\$old_key);
+
+    my $pw1 = prompt_secret('Enter new db password: ');
+    die "Password cannot be empty\n" unless length $pw1;
+    my $pw2 = prompt_secret('Confirm new db password: ');
+    if ($pw1 ne $pw2) {
+        wipe(\$pw1);
+        wipe(\$pw2);
+        die "Passwords do not match\n";
+    }
+    wipe(\$pw2);
+
+    my $new_hdr = new_header();
+    my $new_key = derive_key($pw1, $new_hdr);
+    wipe(\$pw1);
+    write_vault($db_path, $new_hdr, $new_key, $secrets);
+    wipe(\$new_key);
+    say 'Database password updated (restart running agent if active)';
+}
+elsif (defined $opts{q}) {
+    die "Secret name cannot be empty\n" unless length $opts{q};
+    harden_process();
+
+    my $resp = query_agent($sock_path, { cmd => 'get', name => $opts{q} }, 1);
+    die "Agent error: " . ($resp->{error} // 'unknown') . "\n" unless $resp->{ok};
+    my $pw = $resp->{secret};
+
+    if (defined $opts{e}) {
+        die "Missing COMMAND for -e\n" unless @ARGV;
+        my $exp = Expect->new();
+        $exp->slave->clone_winsize_from(\*STDIN) if -t STDIN;
+
+        local $SIG{WINCH} = sub {
+            if (my $pid = $exp->pid) {
+                $exp->slave->clone_winsize_from(\*STDIN) if -t STDIN;
+                kill WINCH => $pid;
+            }
+        };
+
+        $exp->spawn(@ARGV) or die "Cannot spawn command: $!\n";
+
+        if ($opts{f}) {
+            while (defined(my $line = <STDIN>)) {
+                $exp->print($line);
+            }
+        }
+
+        my $timeout = defined $opts{t} ? $opts{t} : 15;
+        $timeout = undef if $timeout == 0;
+
+        my $match = $exp->expect($timeout, $opts{e});
+        if ($match) {
+            my $pw_bytes = encode('UTF-8', $pw);
+            wipe(\$pw);
+            $exp->print($pw_bytes, "\n");
+            wipe(\$pw_bytes);
+            $exp->print("\cD") if $opts{f};
+
+            if (-t STDIN) {
+                $exp->interact();
+            } else {
+                $exp->expect(undef);
+            }
+            $exp->soft_close();
+            my $st = $exp->exitstatus() // 0;
+            exit(WIFEXITED($st) ? WEXITSTATUS($st) : (128 + WTERMSIG($st)));
+        } else {
+            wipe(\$pw);
+            $exp->hard_close();
+            die "Command timed out waiting for prompt\n";
+        }
+    } else {
+        binmode(STDOUT, ':encoding(UTF-8)');
+        print $pw, ($opts{n} ? '' : "\n");
+        wipe(\$pw);
+    }
+}
+
+if ($opts{x}) {
+    my $resp = query_agent($sock_path, { cmd => 'exit' }, 1);
+    die "Agent refused exit\n" unless $resp->{ok};
+
+    # Wait briefly for socket unlink
+    for (1 .. 20) {
+        last unless verify_socket_file($sock_path);
+        select(undef, undef, undef, 0.05);
+    }
+    if (verify_socket_file($sock_path) && query_agent($sock_path, { cmd => 'ping' }, 0)) {
+        die "Unable to kill agent\n";
+    }
+    say 'Agent killed';
+}
